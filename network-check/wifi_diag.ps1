@@ -303,6 +303,34 @@ function Find-PathMtu([string]$Target) {
 }
 
 # ============================================================
+# 采集：上游路径（前几跳），判断是否接在公司内网/光猫下（多重 NAT）
+# ============================================================
+function Test-PrivateIp([string]$Ip) {
+    if (-not $Ip) { return $false }
+    # 10/8、172.16/12、192.168/16、100.64/10（运营商级 NAT）
+    return ($Ip -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)')
+}
+
+function Get-FirstHops([string]$Target = '223.5.5.5', [int]$MaxHops = 6) {
+    $p = New-Object System.Net.NetworkInformation.Ping
+    $buf = New-Object byte[] 32
+    $hops = New-Object System.Collections.Generic.List[object]
+    for ($ttl = 1; $ttl -le $MaxHops; $ttl++) {
+        $opt = New-Object System.Net.NetworkInformation.PingOptions($ttl, $true)
+        $addr = $null; $status = 'Timeout'
+        try {
+            $r = $p.Send($Target, 1000, $buf, $opt)
+            $status = "$($r.Status)"
+            if ($r.Address -and $r.Address.ToString() -ne '0.0.0.0') { $addr = $r.Address.ToString() }
+        } catch {}
+        $hops.Add([pscustomobject]@{ Ttl = $ttl; Address = $addr; Status = $status; Private = (Test-PrivateIp $addr) })
+        if ($status -eq 'Success') { break }
+    }
+    $p.Dispose()
+    return $hops.ToArray()
+}
+
+# ============================================================
 # 采集：多线程下载测速 + 负载下延迟（Bufferbloat）
 # ============================================================
 $script:DownloadWorker = {
@@ -410,7 +438,7 @@ function Invoke-Main {
     $nb = Get-NearbyBss
 
     Write-Progress2 '读取 IP / 网关 / DNS 配置'
-    $cfg = $null; $gw = $null; $sysDns = @(); $ifIndex = $null; $ifAlias = $null; $localMtu = $null
+    $cfg = $null; $gw = $null; $sysDns = @(); $ifIndex = $null; $ifAlias = $null; $localMtu = $null; $link = $null
     $otherDefaultRoutes = @()
     if (Get-Command Get-NetIPConfiguration -ErrorAction SilentlyContinue) {
         $all = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' })
@@ -422,8 +450,24 @@ function Invoke-Main {
             $otherDefaultRoutes = @($all | Where-Object { $_.InterfaceIndex -ne $ifIndex } | ForEach-Object { $_.InterfaceAlias })
             try { $sysDns = @((Get-DnsClientServerAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses) } catch {}
             try { $localMtu = (Get-NetIPInterface -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction Stop).NlMtu } catch {}
+            try {
+                $na = Get-NetAdapter -InterfaceIndex $ifIndex -ErrorAction Stop
+                $link = [pscustomobject]@{ Desc = $na.InterfaceDescription; Speed = "$($na.LinkSpeed)"; Bps = [double]$na.ReceiveLinkSpeed; Media = "$($na.PhysicalMediaType)"; FullDuplex = $na.FullDuplex }
+            } catch {}
         }
     }
+    $isWired = $false
+    if ($link -and $link.Media -match '802\.3') { $isWired = $true }
+    elseif ($link -and -not $w -and $link.Desc -notmatch 'Wi-?Fi|Wireless|WLAN|802\.11|无线') { $isWired = $true }
+
+    Write-Progress2 '探测上游路径（是否接在公司内网 / 光猫之下）'
+    $hops = @(Get-FirstHops '223.5.5.5' 6)
+    $upHops = @()
+    foreach ($h in ($hops | Where-Object { $_.Ttl -ge 2 })) {
+        if ($h.Private) { $upHops += $h } elseif ($h.Address) { break }
+    }
+    $upPing = $null
+    if ($upHops.Count -gt 0) { $upPing = Measure-Ping $upHops[0].Address 20 1000 100 }
 
     Write-Progress2 '读取防火墙 / 网络类型 / 代理 / VPN / IPv6 设置'
     $profiles = @(); $fw = @(); $proxy = $null; $vpn = @(); $v6Global = $false; $v6Temp = $null; $doh = @()
@@ -449,7 +493,8 @@ function Invoke-Main {
     Write-Progress2 '测试延迟 / 丢包 / 抖动（网关 + 国内外公共节点）'
     $pings = New-Object System.Collections.Generic.List[object]
     $gwPing = $null
-    if ($gw) { $gwPing = Measure-Ping $gw 30 1000 100; $pings.Add([pscustomobject]@{ Label = '家里网关(路由器)'; R = $gwPing }) }
+    if ($gw) { $gwPing = Measure-Ping $gw 30 1000 100; $pings.Add([pscustomobject]@{ Label = '网关(你的路由器)'; R = $gwPing }) }
+    if ($upPing) { $pings.Add([pscustomobject]@{ Label = ('上游 ' + $upHops[0].Address); R = $upPing }) }
     $targets = [ordered]@{
         '阿里 223.5.5.5'        = '223.5.5.5'
         '腾讯 119.29.29.29'     = '119.29.29.29'
@@ -509,11 +554,10 @@ function Invoke-Main {
     $adapter5G = $radios -match '802\.11(a|ac|ax|be)\b'
 
     if (-not $hasWifi) {
-        if ($wl.Raw.Count -gt 0) {
-            Add-Advice 3 'WiFi' '本机当前没有连接 WiFi（可能在用网线）。WiFi 相关的检测已跳过，网络质量检测仍有效。'
-        } else {
-            Add-Advice 3 'WiFi' '未能读取 WiFi 信息（netsh 不可用）。'
-        }
+        $t = '本机没有连接 WiFi'
+        if ($isWired) { $t = "本机通过网线连接（$($link.Speed)）" }
+        $t += '，WiFi 信号相关检测已跳过，有线链路与网络质量检测仍有效。无线这一侧（iPhone/iPad/Mac）的质量，请在 Mac 连着该 WiFi 时运行 wifi_diag.sh 检测；iPhone/iPad 可安装苹果的「AirPort 工具」App，在 设置 → AirPort 工具 中打开「无线局域网扫描器」，即可查看信号强度(RSSI)和信道。'
+        Add-Advice 3 'WiFi' $t
     } else {
         # 信号强度
         $rssi = $w.Rssi
@@ -588,27 +632,104 @@ function Invoke-Main {
             }
         }
     }
-    if ($hasWifi -and $nb.NeedLocation) {
+    # 本机没连 WiFi、但无线网卡能扫描时：评估办公室路由器该用哪个信道
+    $scanTop = @()
+    if (-not $hasWifi -and $nb.List.Count -gt 0) {
+        $mySsid = ''
+        try { $mySsid = "$(Read-Host '  本机无线网卡能扫描附近 WiFi。请输入办公室路由器的 WiFi 名称（用于找出它当前的信道，直接回车跳过）')".Trim() } catch {}
+        $mineAps = @()
+        if ($mySsid) { $mineAps = @($nb.List | Where-Object { $_.SSID -eq $mySsid }) }
+        $others = @($nb.List | Where-Object { $_.Channel -and $_.Signal -ge 40 -and (-not $mySsid -or $_.SSID -ne $mySsid) })
+        $s24 = @{}
+        foreach ($c in @(1, 6, 11)) {
+            $s = 0; $cnt = 0
+            foreach ($o in $others) { if ($o.Band -eq '2.4GHz' -and [math]::Abs($o.Channel - $c) -lt 5) { $s += $o.Signal; $cnt++ } }
+            $s24[$c] = @{ S = $s; N = $cnt }
+            $chanReport += "  2.4GHz 信道 $c ：附近较强的其他网络 $cnt 个（干扰分 $s）"
+        }
+        $best24 = @(1, 6, 11) | Sort-Object { $s24[$_].S } | Select-Object -First 1
+        $b5 = @()
+        foreach ($i in @(0, 5)) {
+            $s = 0; $cnt = 0
+            foreach ($o in $others) { if ($o.Band -eq '5GHz' -and (Get-Block5Index $o.Channel) -eq $i) { $s += $o.Signal; $cnt++ } }
+            $b5 += [pscustomobject]@{ I = $i; S = $s; N = $cnt }
+            $chanReport += "  5GHz 信道组 $($script:Blocks5[$i].Name)：附近较强的其他网络 $cnt 个（干扰分 $s）"
+        }
+        $best5 = $b5 | Sort-Object S | Select-Object -First 1
+        $best5Name = $script:Blocks5[$best5.I].Name
+        $best5Ch = $script:Blocks5[$best5.I].Ch[0]
+        $prio = 3
+        foreach ($m in $mineAps) {
+            if (-not $m.Channel) { continue }
+            if ($m.Band -eq '2.4GHz') {
+                $n = @($others | Where-Object { $_.Band -eq '2.4GHz' -and [math]::Abs($_.Channel - $m.Channel) -lt 5 }).Count
+                if ($m.Channel -notin @(1, 6, 11) -or ($n -ge 3 -and $m.Channel -ne $best24)) { $prio = 2 }
+            } elseif ($m.Band -eq '5GHz') {
+                $bi = Get-Block5Index $m.Channel
+                $n = @($others | Where-Object { $_.Band -eq '5GHz' -and (Get-Block5Index $_.Channel) -eq $bi }).Count
+                if ($n -ge 3 -and $bi -ne $best5.I) { $prio = 2 }
+            }
+        }
+        $t = "按台式机所在位置的扫描结果，办公室路由器建议：2.4GHz 用信道 $best24（频宽 20MHz）；5GHz 用 $best5Name 组（如信道 $best5Ch，频宽 80MHz）。"
+        if ($mineAps.Count -gt 0) {
+            $curTxt = (@($mineAps | Sort-Object Band | ForEach-Object { "$($_.Band) 信道 $($_.Channel)（信号 $($_.Signal)%）" }) | Select-Object -Unique) -join '，'
+            $t += "你的路由器「$mySsid」当前：$curTxt。"
+            if ($prio -eq 2) { $t += '当前信道比较拥挤，建议在路由器里手动改为上面的推荐信道。' } else { $t += '当前信道不算拥挤，保持「自动」即可。' }
+        } elseif ($mySsid) {
+            $t += "没有扫描到名为「$mySsid」的网络（可能名称有误、设置了隐藏，或台式机网卡不支持该频段）。"
+        }
+        Add-Advice $prio '信道' $t
+        $scanTop = @($nb.List | Sort-Object Signal -Descending | Select-Object -First 10)
+    }
+    if ($nb.NeedLocation) {
         Add-Advice 3 '信道' 'Windows 11 需要开启「定位服务」才允许扫描附近 WiFi，所以本次没有做信道拥挤度分析。可在 设置 → 隐私和安全性 → 定位 中临时开启后重跑脚本，测完再关闭。'
     }
 
-    # 链路质量：WiFi 段 vs 外网段
-    $wifiBad = $false
+    # 有线网口
+    if ($isWired -and $link) {
+        if ($link.Bps -gt 0 -and $link.Bps -le 100e6) {
+            Add-Advice 1 '有线' ("网口只协商到 $($link.Speed)（百兆），会把网速锁死在约 94Mbps。按顺序排查：① 换一根六类网线（扁线、细线、老五类线最常见问题）；② 检查水晶头和墙面网络面板（千兆需要 8 芯全通，百兆只用 4 芯）；③ 换到路由器的另一个 LAN 口，确认路由器是千兆口；④ 到主板/网卡厂商官网更新网卡驱动。")
+        } elseif ($link.Bps -gt 100e6 -and $link.Bps -lt 1e9) {
+            Add-Advice 2 '有线' ("网口协商速率 $($link.Speed)，低于千兆。建议检查网线和路由器端口。")
+        }
+        if ($link.FullDuplex -eq $false) {
+            Add-Advice 1 '有线' '网口工作在半双工模式，会导致严重丢包和速度波动。通常是网线或水晶头接触不良，或网卡被手动设成了固定速率，请换线并把网卡「速度和双工」设为「自动协商」。'
+        }
+    }
+
+    # 链路质量：本地段 → 公司内网/光猫段 → 外网段
+    $localBad = $false
+    $segName = '电脑 ↔ 路由器的 WiFi'
+    if ($isWired) { $segName = '电脑 ↔ 路由器的网线' }
     if ($gwPing) {
         if ($gwPing.Recv -eq 0) {
-            Add-Advice 3 '诊断' '网关（路由器）不回应 ping（部分路由器默认禁 ping），无法单独评估 WiFi 段质量。'
-        } elseif ($gwPing.LossPct -ge 2 -or $gwPing.Avg -ge 15 -or $gwPing.Jitter -ge 10) {
-            $wifiBad = $true
-            $hint = ''
-            if ($otherDefaultRoutes.Count -eq 0 -and $hasWifi) { $hint = '这段只有「电脑 ↔ 路由器」，与运营商无关，' }
-            Add-Advice 1 '稳定性' ("到路由器的延迟/丢包异常（平均 $(Fmt $gwPing.Avg 'ms')，丢包 $($gwPing.LossPct)%，抖动 $(Fmt $gwPing.Jitter 'ms')）。${hint}问题出在家里 WiFi：信号、信道干扰或路由器负载。优先处理上面「信号/信道/频段」的建议；也可重启路由器、升级固件，排查是否有设备在大流量下载。")
+            Add-Advice 3 '诊断' '网关（路由器）不回应 ping（部分路由器默认禁 ping），无法单独评估本地段质量。'
+        } elseif ($isWired -and ($gwPing.LossPct -ge 1 -or $gwPing.Avg -ge 3 -or $gwPing.Jitter -ge 3)) {
+            $localBad = $true
+            Add-Advice 1 '稳定性' ("网线直连路由器，延迟/丢包本应几乎为零，但实测平均 $(Fmt $gwPing.Avg 'ms')、丢包 $($gwPing.LossPct)%、抖动 $(Fmt $gwPing.Jitter 'ms')。问题在网线、网口或路由器本身：换线、换 LAN 口；重启路由器并检查是否过热（放在通风处）；在路由器后台查看 CPU/内存占用，或是否有设备在大流量下载。")
+        } elseif (-not $isWired -and ($gwPing.LossPct -ge 2 -or $gwPing.Avg -ge 15 -or $gwPing.Jitter -ge 10)) {
+            $localBad = $true
+            Add-Advice 1 '稳定性' ("到路由器的延迟/丢包异常（平均 $(Fmt $gwPing.Avg 'ms')，丢包 $($gwPing.LossPct)%，抖动 $(Fmt $gwPing.Jitter 'ms')）。这段只有「${segName}」，与运营商无关，问题出在信号、信道干扰或路由器负载。优先处理上面「信号/信道/频段」的建议；也可重启路由器、升级固件，排查是否有设备在大流量下载。")
+        }
+    }
+    $upBad = $false
+    if ($upHops.Count -gt 0) {
+        $upAddr = $upHops[0].Address
+        Add-Advice 3 '网络结构' ("检测到你的路由器上游还有私网设备（$upAddr），说明办公室路由器接在公司内网（或光猫）之下，属于多重 NAT。好处：你的设备与公司其他电脑相互隔离。需要了解的是：① 速度上限取决于公司出口带宽和 IT 的限速策略；② 公司网络管理方仍能看到你访问的域名和 IP（只是看不到 HTTPS 的具体内容），见隐私建议；③ 视频会议、FaceTime 一般不受多重 NAT 影响。")
+        if (-not $localBad -and $upPing -and $upPing.Recv -gt 0 -and ($upPing.LossPct -ge 2 -or $upPing.Avg -ge 20)) {
+            $upBad = $true
+            Add-Advice 1 '稳定性' ("你的路由器本身正常，但到上游公司网络设备 $upAddr 的质量差（平均 $(Fmt $upPing.Avg 'ms')，丢包 $($upPing.LossPct)%）。问题在「路由器 WAN 口 ↔ 公司交换机」这一段：检查路由器 WAN 口网线、在路由器后台确认 WAN 口协商到 1000M，并请 IT 检查对应交换机端口。（注：部分设备会限制对自身的 ping 响应，若网页使用正常可忽略此条。）")
         }
     }
     if ($cnPing) {
         if ($cnPing.Recv -eq 0) {
-            Add-Advice 1 '连通性' '无法 ping 通国内公共节点 223.5.5.5。若网页也打不开，请检查光猫/路由器指示灯，或联系运营商。'
-        } elseif (-not $wifiBad -and ($cnPing.LossPct -ge 2 -or $cnPing.Avg -ge 60)) {
-            Add-Advice 1 '运营商' ("家里 WiFi 段正常，但到外网质量差（223.5.5.5 平均 $(Fmt $cnPing.Avg 'ms')，丢包 $($cnPing.LossPct)%）。问题在光猫或运营商侧：① 重启光猫；② 检查光猫光信号（LOS 灯不应亮红）；③ 高峰期持续如此可报修，要求检测光衰。")
+            Add-Advice 1 '连通性' '无法 ping 通国内公共节点 223.5.5.5。若网页也打不开，请检查路由器 WAN 口和上游线路；若网页正常，可能是上游防火墙禁止了 ping，可忽略。'
+        } elseif (-not $localBad -and -not $upBad -and ($cnPing.LossPct -ge 2 -or $cnPing.Avg -ge 60)) {
+            if ($upHops.Count -gt 0) {
+                Add-Advice 1 '外网' ("你的路由器和公司内网段都正常，但到外网质量差（223.5.5.5 平均 $(Fmt $cnPing.Avg 'ms')，丢包 $($cnPing.LossPct)%）。问题在公司出口带宽、出口防火墙或运营商线路，需要 IT 处理：可请 IT 查看出口带宽占用、是否对你的端口限速，以及能否给视频会议设置优先级。")
+            } else {
+                Add-Advice 1 '外网' ("本地段正常，但到外网质量差（223.5.5.5 平均 $(Fmt $cnPing.Avg 'ms')，丢包 $($cnPing.LossPct)%）。问题在光猫或运营商侧：① 重启光猫；② 检查光猫光信号（LOS 灯不应亮红）；③ 高峰期持续如此可报修，要求检测光衰。")
+            }
         }
     }
 
@@ -638,7 +759,10 @@ function Invoke-Main {
             $sec = $okDns | Where-Object { -not $_.IsSystem -and $_.Label -ne $bestDns.Label } | Select-Object -First 1
             $t = "当前系统 DNS 偏慢或不稳定。测试中最快的是 $($bestDns.Label)（中位数 $(Fmt $bestDns.R.Median 'ms')）。"
             if ($sec) { $t += "建议首选 $($bestDns.R.Server)，备用 $($sec.R.Server)。" }
-            $t += '最好在路由器里改（全家设备生效），或在 Windows 设置 → 网络 → WLAN → 硬件属性 → DNS 服务器分配 里改。'
+            $nic = 'WLAN'
+            if ($isWired) { $nic = '以太网' }
+            $t += "最好在路由器里改（所有连这台路由器的设备都生效），或在 Windows 设置 → 网络和 Internet → $nic → DNS 服务器分配 → 编辑 里改。"
+            if ($upHops.Count -gt 0) { $t += '【公司网络注意】如果需要访问公司内部系统（OA、ERP、内网网址等），公共 DNS 解析不了内部域名。改之前先打开这些系统确认一下，或请 IT 告知内部 DNS 地址并设为备用。' }
             Add-Advice 2 'DNS' $t
         }
     }
@@ -658,7 +782,7 @@ function Invoke-Main {
     }
     $curProfile = $profiles | Where-Object { $_.InterfaceIndex -eq $ifIndex } | Select-Object -First 1
     if ($curProfile -and "$($curProfile.NetworkCategory)" -eq 'Private') {
-        Add-Advice 3 '安全' '当前网络被设为「专用网络」（允许被局域网发现、共享文件）。如果这是家里网络没问题；如果是咖啡店/酒店/公司访客 WiFi，请改为「公用网络」。'
+        Add-Advice 3 '安全' '当前网络被设为「专用网络」（允许被局域网发现、共享文件）。如果这台路由器下只有你自己的设备，问题不大；不需要局域网共享文件或打印机时，改为「公用网络」更稳妥（设置 → 网络和 Internet → 以太网/WLAN → 网络配置文件类型）。咖啡店、酒店或访客 WiFi 一律用「公用」。'
     }
 
     # 代理 / VPN
@@ -689,9 +813,19 @@ function Invoke-Main {
         Add-Advice 3 'MTU' "到外网的路径 MTU 只有 $pmtu，偏低。如果遇到个别网站/应用「能连上但加载不出来」，可在路由器把 WAN 口 MTU 设为 $pmtu（PPPoE 拨号通常为 1492）。"
     }
 
+    # 百兆瓶颈（台式机网口已是千兆，但测速卡在 ~94Mbps）
+    $linkIs100 = $isWired -and $link -and $link.Bps -gt 0 -and $link.Bps -le 100e6
+    if (-not $linkIs100 -and $dl -and $dl.Mbps -and $dl.Mbps -ge 80 -and $dl.Mbps -le 98) {
+        Add-Advice 2 '速度' ("测速约 $($dl.Mbps) Mbps，正好卡在百兆链路的上限（约 94Mbps）附近。如果你的宽带或公司分配的带宽高于 100M，说明链路上某处只有百兆：在路由器后台查看 WAN 口是否协商到 1000M（WAN 口网线、公司交换机端口都可能是百兆），或询问 IT 是否对该端口限速 100M。")
+    }
+
     # 通用建议
-    Add-Advice 3 '隐私' '在 Windows 设置 → 网络和 Internet → WLAN 中开启「随机硬件地址」，防止商场/公共 WiFi 通过 MAC 地址追踪你的行踪。'
-    Add-Advice 3 '安全' '路由器侧：修改默认管理密码、关闭 WPS、关闭「远程管理（WAN 口管理）」、及时升级固件；智能家居/摄像头放到独立的访客网络，与电脑手机隔离。'
+    if ($isWired) {
+        Add-Advice 3 '隐私' '电脑名称会出现在路由器设备列表和局域网里。名称里如果有真实姓名或职务（如「张总-PC」），建议改成中性名称：设置 → 系统 → 系统信息 → 重命名这台电脑。iPhone、iPad、Mac 的设备名称也一样（会显示在隔空投送、蓝牙和网络中）。'
+    } else {
+        Add-Advice 3 '隐私' '在 Windows 设置 → 网络和 Internet → WLAN 中开启「随机硬件地址」，防止商场/公共 WiFi 通过 MAC 地址追踪你的行踪。'
+    }
+    Add-Advice 3 '安全' '路由器侧：修改默认管理密码、关闭 WPS、关闭「远程管理（WAN 口管理）」、关闭 UPnP、及时升级固件；访客的手机连「访客网络」（开启访客隔离），不要连你的主网络。'
 
     # ---------- 输出报告 ----------
     Out-Line 'WiFi / 网络环境诊断报告'
@@ -721,7 +855,12 @@ function Invoke-Main {
     Out-Section '二、信道拥挤度（附近信号 ≥40% 的其他网络）'
     if ($chanReport.Count -gt 0) { $chanReport | ForEach-Object { Out-Line $_ } }
     elseif ($nb.NeedLocation) { Out-Line '未扫描：需要开启 Windows 定位服务。' }
+    elseif ($nb.List.Count -eq 0) { Out-Line '未扫描：本机没有无线网卡，或无线功能已关闭。' }
     else { Out-Line ("共扫描到 {0} 个接入点，无法分析当前频段。" -f $nb.List.Count) }
+    if ($scanTop.Count -gt 0) {
+        Out-Line '  附近信号最强的网络（用于找到你自己的路由器）：'
+        foreach ($x in $scanTop) { Out-Line ('    {0,-28} {1,-7} 信道 {2,-4} 信号 {3}%' -f $(if ($x.SSID) { $x.SSID } else { '(隐藏网络)' }), $x.Band, $x.Channel, $x.Signal) }
+    }
     if ($nb.List.Count -gt 0) {
         $by = $nb.List | Where-Object { $_.Channel } | Group-Object Band | Sort-Object Name
         foreach ($g in $by) {
@@ -732,6 +871,19 @@ function Invoke-Main {
 
     Out-Section '三、IP / DNS / 系统设置'
     Out-Line ("接口：{0}    网关：{1}    本地 MTU：{2}    路径 MTU：{3}" -f $ifAlias, $gw, $localMtu, $(if ($pmtu) { $pmtu } else { '未测出' }))
+    if ($link) {
+        $dup = '未知'
+        if ($link.FullDuplex -eq $true) { $dup = '全双工' } elseif ($link.FullDuplex -eq $false) { $dup = '半双工' }
+        Out-Line ("网卡：{0}    协商速率：{1}    {2}    {3}" -f $link.Desc, $link.Speed, $dup, $(if ($isWired) { '有线' } else { '无线' }))
+    }
+    if ($hops.Count -gt 0) {
+        $hopTxt = @($hops | ForEach-Object {
+            $a = $_.Address; if (-not $a) { $a = '*' }
+            $tag = ''; if ($_.Private) { $tag = '(私网)' }
+            "$($_.Ttl). $a$tag"
+        }) -join '  →  '
+        Out-Line ("上游路径：{0}" -f $hopTxt)
+    }
     Out-Line ("系统 DNS：{0}" -f ($sysDns -join ', '))
     Out-Line ("IPv6：{0}{1}" -f $(if ($v6Global) { '有公网地址' } else { '无公网地址' }), $(if ($v6Ping) { "，连通性 丢包 $($v6Ping.LossPct)% 平均 $(Fmt $v6Ping.Avg 'ms')" } else { '' }))
     if ($v6Temp) { Out-Line ("IPv6 临时地址(隐私扩展)：{0}" -f $v6Temp) }
@@ -750,7 +902,7 @@ function Invoke-Main {
         $r = $x.R
         Out-Line ('{0,-22} {1,8} {2,8} {3,8} {4,8} {5,8}' -f $x.Label, $r.LossPct, (Fmt $r.Avg), (Fmt $r.Min '' 0), (Fmt $r.Max '' 0), (Fmt $r.Jitter))
     }
-    Out-Line '参考：网关 <5ms 且不丢包为优；国内节点 <30ms 为优；抖动 <5ms 适合游戏/通话。'
+    Out-Line '参考：网线到网关应 ≤1–2ms 且不丢包；WiFi 到网关 <5ms 为优；国内节点 <30ms 为优；抖动 <5ms 适合视频会议。'
 
     Out-Section '五、DNS 解析速度（缓存命中后的中位数，越小越好）'
     foreach ($d in ($dnsList | Sort-Object { if ($null -eq $_.R.Median) { 99999 } else { $_.R.Median } })) {
